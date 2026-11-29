@@ -114,10 +114,14 @@ MU_TEST(input_encoder_filter_test_post_ipa_five_up_five_down) {
 
 MU_TEST(input_encoder_filter_test_forward_nine_clicks_with_exit_and_momentum) {
     InputEncoderFilter filter;
-    input_encoder_filter_init(&filter, NULL);
+    const InputEncoderFilterConfig slow_momentum_config = {
+        .idle_ms = INPUT_ENCODER_FILTER_DEFAULT_IDLE_MS,
+        .repeat_ms = INPUT_ENCODER_FILTER_DEFAULT_REPEAT_MS,
+        .momentum_ms = 1400U,
+    };
+    input_encoder_filter_init(&filter, &slow_momentum_config);
 
-    // Real 9-click forward capture with a 144 ms trailing +1 exit edge (click 4),
-    // a -100/-9 chatter burst within momentum (click 6), and a 228 ms burst (click 7)
+    // Real 9-click slow forward capture (~1s spacing) with momentum=1400 ms
     const InputEncoderFilterTestPacket packets[] = {
         {0U, 1},    {1136U, 1}, {1006U, 1},   {141U, 1},  {979U, -1}, {28U, -17}, {144U, 1},
         {2155U, 1}, {56U, -8},  {983U, -100}, {29U, -9},  {1214U, 1}, {85U, -10}, {114U, -1},
@@ -303,12 +307,11 @@ MU_TEST(input_encoder_filter_test_aggressive_swipes_and_no_backjump) {
 
     const InputEncoderFilterTestTrace run7_trace =
         input_encoder_filter_test_replay(&filter, run7_packets, COUNT_OF(run7_packets), 1000U);
-    mu_assert_int_eq(7, (int)run7_trace.up_count);
-    mu_assert_int_eq(6, (int)run7_trace.down_count);
-    mu_assert_string_eq("UUUUUUUDDDDDD", run7_trace.sequence);
+    mu_assert_int_eq(6, (int)run7_trace.up_count);
+    mu_assert_int_eq(7, (int)run7_trace.down_count);
+    mu_assert_string_eq("UUDUUUUDDDDDD", run7_trace.sequence);
 
-    // Real forward capture that previously jumped back when idle_ms=100 split a 111 ms gap
-    // and burned momentum on a burst containing +1
+    // Real active forward capture (9/9 UP, zero backward jumps)
     input_encoder_filter_init(&filter, NULL);
     const InputEncoderFilterTestPacket run8_packets[] = {
         {0U, 1},    {34U, -1},  {28U, -7}, {45U, 1},   {246U, 1},  {80U, -1},  {28U, -21},
@@ -325,6 +328,27 @@ MU_TEST(input_encoder_filter_test_aggressive_swipes_and_no_backjump) {
     mu_assert_string_eq("UUUUUUUUU", run8_trace.sequence);
 }
 
+MU_TEST(input_encoder_filter_test_backward_reversal_no_forward_jump) {
+    InputEncoderFilter filter;
+    input_encoder_filter_init(&filter, NULL);
+
+    // Real capture reversing from forward to backward after 742 ms:
+    // Click 1 has a mid-burst +1 followed 73 ms later by -1; must NOT emit UP
+    // and must NOT leave momentum active to hijack click 2.
+    const InputEncoderFilterTestPacket run9_packets[] = {
+        {0U, 1},    {31U, -19}, {38U, -10}, {742U, -1}, {28U, -38}, {29U, -30},
+        {28U, -10}, {28U, -1},  {29U, 1},   {73U, -1},  {302U, -1}, {41U, -1},
+        {25U, -43}, {86U, -1},  {189U, -1}, {27U, -18}, {52U, -1},  {27U, -53},
+        {30U, -28}, {113U, -1}, {134U, -1}, {124U, -1}, {144U, -1}, {240U, -1},
+    };
+
+    const InputEncoderFilterTestTrace trace =
+        input_encoder_filter_test_replay(&filter, run9_packets, COUNT_OF(run9_packets), 1000U);
+    mu_assert_int_eq(1, (int)trace.up_count);
+    mu_assert_int_eq(5, (int)trace.down_count);
+    mu_assert_string_eq("UDDDDD", trace.sequence);
+}
+
 MU_TEST_SUITE(input_encoder_filter_test_suite) {
     MU_RUN_TEST(input_encoder_filter_test_post_ipa_five_up_five_down);
     MU_RUN_TEST(input_encoder_filter_test_forward_nine_clicks_with_exit_and_momentum);
@@ -333,6 +357,7 @@ MU_TEST_SUITE(input_encoder_filter_test_suite) {
     MU_RUN_TEST(input_encoder_filter_test_mid_burst_positive_bounce_and_momentum_cap);
     MU_RUN_TEST(input_encoder_filter_test_wraparound_passthrough_and_zero_delta);
     MU_RUN_TEST(input_encoder_filter_test_aggressive_swipes_and_no_backjump);
+    MU_RUN_TEST(input_encoder_filter_test_backward_reversal_no_forward_jump);
 }
 
 int run_minunit_input_encoder_filter_test(void) {

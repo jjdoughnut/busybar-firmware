@@ -7,10 +7,11 @@
  * emit clean small deltas (+1 / -1):
  * - Positive entry (+1 out of idle) emits InputKeyUp immediately (0 ms lag)
  *   and suppresses subsequent chatter until the wheel is quiet for idle_ms.
- * - Negative entry buffers briefly (50 ms for a clean lone -1 or trailing +1
- *   exit edge, up to 100 ms for noisy chatter) so forward clicks that start
- *   with chatter but settle with a +1 exit edge or accumulate >= +2 forward
- *   counts still resolve as InputKeyUp.
+ * - Negative entry buffers briefly (50 ms for a clean lone -1, 100 ms for any
+ *   multi-packet or noisy burst) so forward clicks that start with chatter but
+ *   settle with a +1 exit edge or accumulate >= +2 forward counts still resolve
+ *   as InputKeyUp, while mid-burst +1 bounces followed by negative chatter stay
+ *   InputKeyDown.
  * - During active upward scrolling (within momentum_ms of a confirmed +1 entry),
  *   at most one consecutive ambiguous heavy-chatter burst preserves upward
  *   direction; clean negative clicks always reverse immediately.
@@ -35,7 +36,7 @@ extern "C" {
 #define INPUT_ENCODER_FILTER_DEFAULT_REPEAT_MS (240U)
 
 /** Default upward momentum window (ms) for one ambiguous heavy-chatter burst (0 disables). */
-#define INPUT_ENCODER_FILTER_DEFAULT_MOMENTUM_MS (1400U)
+#define INPUT_ENCODER_FILTER_DEFAULT_MOMENTUM_MS (700U)
 
 /** Maximum allowed idle quiet time in milliseconds. */
 #define INPUT_ENCODER_FILTER_MAX_IDLE_MS (1000U)

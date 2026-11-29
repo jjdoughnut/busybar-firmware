@@ -3,10 +3,10 @@
 #include <furi.h>
 #include <string.h>
 
-/** Short decision wait (ms) for a lone clean -1 or trailing +1 exit edge (~1.8 QEI ticks). */
+/** Short decision wait (ms) for a lone clean -1 (~1.8 QEI ticks). */
 #define INPUT_ENCODER_FILTER_EARLY_DECIDE_MS (50U)
 
-/** Quiet wait (ms) before deciding a noisy negative-entry burst (~3.5 QEI ticks). */
+/** Quiet wait (ms) before deciding a multi-packet or noisy negative-entry burst (~3.5 QEI ticks). */
 #define INPUT_ENCODER_FILTER_NOISY_DECIDE_MS (100U)
 
 /** Negative delta magnitude at or below which a packet indicates contact chatter. */
@@ -26,9 +26,8 @@ static uint32_t input_encoder_filter_pending_timer_ms(const InputEncoderFilter* 
     if(instance->config.idle_ms > 0U) {
         const bool is_clean_single_down =
             (instance->packet_count == 1U && instance->last_delta == -1);
-        const bool has_positive_exit = (instance->last_delta > 0);
 
-        if(is_clean_single_down || has_positive_exit) {
+        if(is_clean_single_down) {
             delay_ms = input_encoder_filter_min_u32(
                 INPUT_ENCODER_FILTER_EARLY_DECIDE_MS, instance->config.idle_ms);
         } else {
@@ -66,10 +65,7 @@ static int8_t
            instance->last_confirmed_dir == 1 && !instance->is_momentum_used &&
            since_confirmed_ms < instance->config.momentum_ms) {
             chosen_dir = 1;
-            // Only consume the one-shot blind momentum token when no +1 edge appeared at all.
-            if(instance->positive_delta_sum == 0) {
-                instance->is_momentum_used = true;
-            }
+            instance->is_momentum_used = true;
         } else {
             chosen_dir = -1;
             instance->last_confirmed_dir = -1;
