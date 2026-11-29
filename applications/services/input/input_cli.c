@@ -92,9 +92,28 @@ static void input_cli_command_send(PipeSide* pipe, FuriString* args, FuriPubSub*
     furi_string_free(str_tmp);
 }
 
-static void input_cli_enc_print_status(Input* input) {
+#define INPUT_CLI_ENCODER_DEBUG_QUEUE_SIZE (32U)
+#define INPUT_CLI_ENCODER_LOG_TIMEOUT_MS   (100U)
+
+static const char* const input_cli_encoder_event_names[] = {
+    [InputEncoderDebugEventTypeRaw] = "RAW",
+    [InputEncoderDebugEventTypeEmitUp] = "EMIT UP",
+    [InputEncoderDebugEventTypeEmitDown] = "EMIT DOWN",
+    [InputEncoderDebugEventTypeDropCancel] = "DROP CANCEL",
+    [InputEncoderDebugEventTypeDropReverse] = "DROP REVERSE",
+};
+static_assert(COUNT_OF(input_cli_encoder_event_names) == InputEncoderDebugEventTypeMax);
+
+static const char* input_cli_encoder_get_event_name(InputEncoderDebugEventType type) {
+    furi_check(type < InputEncoderDebugEventTypeMax);
+    return input_cli_encoder_event_names[type];
+}
+
+static void input_cli_encoder_print_status(Input* instance) {
+    furi_assert(instance);
+
     InputEncoderFilterStatus status;
-    input_encoder_filter_get_status(input, &status);
+    input_get_encoder_filter_status(instance, &status);
 
     printf("Encoder filter:\r\n");
     printf("  settle_ms:     %" PRIu32 "\r\n", status.config.settle_ms);
@@ -106,35 +125,22 @@ static void input_cli_enc_print_status(Input* input) {
     printf("  dropped_reverse: %" PRIu32 "\r\n", status.dropped_reverse_count);
 }
 
-static void input_cli_enc_debug_callback(const void* value, void* ctx) {
+static void input_cli_encoder_debug_callback(const void* value, void* context) {
     furi_assert(value);
-    furi_assert(ctx);
-    FuriMessageQueue* debug_queue = ctx;
+    furi_assert(context);
+    FuriMessageQueue* debug_queue = context;
     furi_message_queue_put(debug_queue, value, 0);
 }
 
-static const char* input_cli_enc_event_name(InputEncoderDebugEventType type) {
-    switch(type) {
-    case InputEncoderDebugEventRaw:
-        return "RAW";
-    case InputEncoderDebugEventEmitUp:
-        return "EMIT UP";
-    case InputEncoderDebugEventEmitDown:
-        return "EMIT DOWN";
-    case InputEncoderDebugEventDropCancel:
-        return "DROP CANCEL";
-    case InputEncoderDebugEventDropReverse:
-        return "DROP REVERSE";
-    default:
-        return "UNKNOWN";
-    }
-}
+static void input_cli_encoder_log(PipeSide* pipe, Input* instance) {
+    furi_assert(pipe);
+    furi_assert(instance);
 
-static void input_cli_enc_log(PipeSide* pipe, Input* input) {
-    FuriPubSub* debug_pubsub = input_get_encoder_debug_pubsub(input);
-    FuriMessageQueue* debug_queue = furi_message_queue_alloc(32, sizeof(InputEncoderDebugEvent));
+    FuriPubSub* debug_pubsub = input_get_encoder_debug_pubsub(instance);
+    FuriMessageQueue* debug_queue = furi_message_queue_alloc(
+        INPUT_CLI_ENCODER_DEBUG_QUEUE_SIZE, sizeof(InputEncoderDebugEvent));
     FuriPubSubSubscription* subscription =
-        furi_pubsub_subscribe(debug_pubsub, input_cli_enc_debug_callback, debug_queue);
+        furi_pubsub_subscribe(debug_pubsub, input_cli_encoder_debug_callback, debug_queue);
 
     InputEncoderDebugEvent event;
     bool has_prev = false;
@@ -142,16 +148,26 @@ static void input_cli_enc_log(PipeSide* pipe, Input* input) {
 
     printf("Streaming encoder events. Press CTRL+C to stop\r\n");
     while(!cli_is_pipe_broken_or_is_etx_next_char(pipe)) {
-        if(furi_message_queue_get(debug_queue, &event, 100) == FuriStatusOk) {
+        if(furi_message_queue_get(debug_queue, &event, INPUT_CLI_ENCODER_LOG_TIMEOUT_MS) ==
+           FuriStatusOk) {
             const uint32_t dt_ms = has_prev ? (event.tick_ms - prev_tick_ms) : 0;
             has_prev = true;
             prev_tick_ms = event.tick_ms;
 
-            printf(
-                "[+%4" PRIu32 "ms] %-12s delta=%+" PRId32 "\r\n",
-                dt_ms,
-                input_cli_enc_event_name(event.type),
-                event.delta);
+            if(event.step_count > 0) {
+                printf(
+                    "[+%4" PRIu32 "ms] %-12s net=%+" PRId32 " steps=%" PRIu32 "\r\n",
+                    dt_ms,
+                    input_cli_encoder_get_event_name(event.type),
+                    event.net_steps,
+                    event.step_count);
+            } else {
+                printf(
+                    "[+%4" PRIu32 "ms] %-12s delta=%+" PRId32 "\r\n",
+                    dt_ms,
+                    input_cli_encoder_get_event_name(event.type),
+                    event.net_steps);
+            }
             fflush(stdout);
         }
     }
@@ -160,69 +176,87 @@ static void input_cli_enc_log(PipeSide* pipe, Input* input) {
     furi_message_queue_free(debug_queue);
 }
 
+static bool input_cli_encoder_set_config(Input* instance, FuriString* args) {
+    furi_assert(instance);
+    furi_assert(args);
+
+    bool is_handled = false;
+    int settle_ms = 0;
+    int lockout_ms = 0;
+    int confirm_steps = 0;
+
+    do {
+        if(!args_read_int_and_trim(args, &settle_ms) ||
+           !args_read_int_and_trim(args, &lockout_ms) ||
+           !args_read_int_and_trim(args, &confirm_steps)) {
+            break;
+        }
+
+        const bool is_valid =
+            (settle_ms >= 0 && (uint32_t)settle_ms <= INPUT_ENCODER_FILTER_MAX_SETTLE_MS) &&
+            (lockout_ms >= 0 &&
+             (uint32_t)lockout_ms <= INPUT_ENCODER_FILTER_MAX_REVERSAL_LOCKOUT_MS) &&
+            (confirm_steps >= 0 &&
+             (uint32_t)confirm_steps <= INPUT_ENCODER_FILTER_MAX_REVERSAL_CONFIRM_STEPS);
+
+        if(!is_valid) {
+            printf(
+                "Out of range: settle_ms 0..%u, lockout_ms 0..%u, confirm_steps 0..%u\r\n",
+                INPUT_ENCODER_FILTER_MAX_SETTLE_MS,
+                INPUT_ENCODER_FILTER_MAX_REVERSAL_LOCKOUT_MS,
+                INPUT_ENCODER_FILTER_MAX_REVERSAL_CONFIRM_STEPS);
+            is_handled = true;
+            break;
+        }
+
+        const InputEncoderFilterConfig config = {
+            .settle_ms = (uint32_t)settle_ms,
+            .reversal_lockout_ms = (uint32_t)lockout_ms,
+            .reversal_confirm_steps = (uint8_t)confirm_steps,
+        };
+        input_set_encoder_filter_config(instance, &config);
+        input_cli_encoder_print_status(instance);
+        is_handled = true;
+    } while(false);
+
+    return is_handled;
+}
+
 static void input_cli_command_enc(PipeSide* pipe, FuriString* args) {
     FuriString* subcmd = furi_string_alloc();
-    Input* input = furi_record_open(RECORD_INPUT);
+    Input* instance = furi_record_open(RECORD_INPUT);
 
-    bool handled = false;
+    bool is_handled = false;
     do {
-        if(!args_read_string_and_trim(args, subcmd)) break;
+        if(!args_read_string_and_trim(args, subcmd)) {
+            break;
+        }
 
         if(furi_string_cmp_str(subcmd, "status") == 0) {
-            input_cli_enc_print_status(input);
-            handled = true;
+            input_cli_encoder_print_status(instance);
+            is_handled = true;
         } else if(furi_string_cmp_str(subcmd, "off") == 0) {
-            const EncoderFilterConfig cfg = {
+            const InputEncoderFilterConfig config = {
                 .settle_ms = 0,
                 .reversal_lockout_ms = 0,
                 .reversal_confirm_steps = 0,
             };
-            input_encoder_filter_set_config(input, &cfg);
+            input_set_encoder_filter_config(instance, &config);
             printf("Encoder filter disabled (stock pass-through)\r\n");
-            handled = true;
+            is_handled = true;
         } else if(furi_string_cmp_str(subcmd, "reset") == 0) {
-            input_encoder_filter_reset_defaults(input);
-            input_cli_enc_print_status(input);
-            handled = true;
+            input_reset_encoder_filter_defaults(instance);
+            input_cli_encoder_print_status(instance);
+            is_handled = true;
         } else if(furi_string_cmp_str(subcmd, "log") == 0) {
-            input_cli_enc_log(pipe, input);
-            handled = true;
+            input_cli_encoder_log(pipe, instance);
+            is_handled = true;
         } else if(furi_string_cmp_str(subcmd, "set") == 0) {
-            int settle_ms = 0;
-            int lockout_ms = 0;
-            int confirm_steps = 0;
-
-            if(!args_read_int_and_trim(args, &settle_ms) ||
-               !args_read_int_and_trim(args, &lockout_ms) ||
-               !args_read_int_and_trim(args, &confirm_steps)) {
-                break;
-            }
-
-            if(settle_ms < 0 || (uint32_t)settle_ms > ENCODER_FILTER_MAX_SETTLE_MS ||
-               lockout_ms < 0 || (uint32_t)lockout_ms > ENCODER_FILTER_MAX_REVERSAL_LOCKOUT_MS ||
-               confirm_steps < 0 ||
-               (uint32_t)confirm_steps > ENCODER_FILTER_MAX_REVERSAL_CONFIRM_STEPS) {
-                printf(
-                    "Out of range: settle_ms 0..%u, lockout_ms 0..%u, confirm_steps 0..%u\r\n",
-                    ENCODER_FILTER_MAX_SETTLE_MS,
-                    ENCODER_FILTER_MAX_REVERSAL_LOCKOUT_MS,
-                    ENCODER_FILTER_MAX_REVERSAL_CONFIRM_STEPS);
-                handled = true;
-                break;
-            }
-
-            const EncoderFilterConfig cfg = {
-                .settle_ms = (uint32_t)settle_ms,
-                .reversal_lockout_ms = (uint32_t)lockout_ms,
-                .reversal_confirm_steps = (uint8_t)confirm_steps,
-            };
-            input_encoder_filter_set_config(input, &cfg);
-            input_cli_enc_print_status(input);
-            handled = true;
+            is_handled = input_cli_encoder_set_config(instance, args);
         }
     } while(false);
 
-    if(!handled) {
+    if(!is_handled) {
         input_cli_print_usage(pipe, NULL);
     }
 
