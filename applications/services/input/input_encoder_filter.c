@@ -3,14 +3,17 @@
 #include <furi.h>
 #include <string.h>
 
-/** Short decision wait (ms) for a lone clean -1 or trailing +1 exit edge (~2.5 QEI ticks). */
-#define INPUT_ENCODER_FILTER_EARLY_DECIDE_MS (70U)
+/** Short decision wait (ms) for a lone clean -1 or trailing +1 exit edge (~1.8 QEI ticks). */
+#define INPUT_ENCODER_FILTER_EARLY_DECIDE_MS (50U)
 
-/** Quiet wait (ms) before deciding a noisy negative-entry burst (~5.5 QEI ticks). */
-#define INPUT_ENCODER_FILTER_NOISY_DECIDE_MS (160U)
+/** Quiet wait (ms) before deciding a noisy negative-entry burst (~3.5 QEI ticks). */
+#define INPUT_ENCODER_FILTER_NOISY_DECIDE_MS (100U)
 
 /** Negative delta magnitude at or below which a packet indicates contact chatter. */
 #define INPUT_ENCODER_FILTER_CHATTER_DELTA_THRESHOLD (-4)
+
+/** Positive delta sum inside one burst that unambiguously confirms upward motion. */
+#define INPUT_ENCODER_FILTER_POSITIVE_CONFIRM_SUM (2)
 
 static uint32_t input_encoder_filter_min_u32(uint32_t first, uint32_t second) {
     return (first < second) ? first : second;
@@ -43,7 +46,13 @@ static int8_t
 
     int8_t chosen_dir = -1;
 
-    if(instance->last_delta > 0) {
+    if(instance->positive_delta_sum >= INPUT_ENCODER_FILTER_POSITIVE_CONFIRM_SUM) {
+        // Multiple forward edges (or +2) inside one burst unambiguously confirm upward rotation.
+        chosen_dir = 1;
+        instance->last_confirmed_dir = 1;
+        instance->last_confirmed_ms = now_ms;
+        instance->is_momentum_used = false;
+    } else if(instance->last_delta > 0) {
         // Clean forward exit edge after mid-click chatter.
         // Emit UP, but do not refresh confirmed UP momentum from an exit-only guess.
         chosen_dir = 1;
@@ -57,7 +66,10 @@ static int8_t
            instance->last_confirmed_dir == 1 && !instance->is_momentum_used &&
            since_confirmed_ms < instance->config.momentum_ms) {
             chosen_dir = 1;
-            instance->is_momentum_used = true;
+            // Only consume the one-shot blind momentum token when no +1 edge appeared at all.
+            if(instance->positive_delta_sum == 0) {
+                instance->is_momentum_used = true;
+            }
         } else {
             chosen_dir = -1;
             instance->last_confirmed_dir = -1;
@@ -103,6 +115,7 @@ void input_encoder_filter_reset_state(InputEncoderFilter* instance) {
     instance->last_emit_ms = 0U;
     instance->last_delta = 0;
     instance->min_delta = 0;
+    instance->positive_delta_sum = 0;
     instance->packet_count = 0U;
     instance->last_confirmed_dir = 0;
     instance->last_confirmed_ms = 0U;
@@ -168,6 +181,7 @@ InputEncoderFilterOutput
             instance->last_packet_ms = now_ms;
             instance->last_delta = delta;
             instance->min_delta = delta;
+            instance->positive_delta_sum = (delta > 0) ? delta : 0;
             instance->packet_count = 1U;
 
             if(delta > 0) {
@@ -194,6 +208,9 @@ InputEncoderFilterOutput
         instance->packet_count++;
         if(delta < instance->min_delta) {
             instance->min_delta = delta;
+        }
+        if(delta > 0) {
+            instance->positive_delta_sum += delta;
         }
 
         if(instance->is_emitted) {

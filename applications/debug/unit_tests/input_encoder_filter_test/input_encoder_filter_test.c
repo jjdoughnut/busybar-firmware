@@ -281,6 +281,50 @@ MU_TEST(input_encoder_filter_test_wraparound_passthrough_and_zero_delta) {
     mu_assert_int_eq(0, (int)raw_down.timer_ms);
 }
 
+MU_TEST(input_encoder_filter_test_aggressive_swipes_and_no_backjump) {
+    InputEncoderFilter filter;
+    input_encoder_filter_init(&filter, NULL);
+
+    // Real 13-swipe aggressive capture: 7 forward swipes (including multi-+1 swipe 4)
+    // followed after a 3.5 s pause by 6 backward swipes
+    const InputEncoderFilterTestPacket run7_packets[] = {
+        {0U, -81},  {28U, -12}, {29U, -7},  {28U, 2},    {755U, 2},  {29U, -29}, {28U, -21},
+        {29U, -14}, {28U, -16}, {771U, -1}, {28U, -38},  {29U, 1},   {28U, -4},  {28U, -1},
+        {29U, -9},  {28U, -18}, {623U, -1}, {28U, 1},    {21U, -1},  {28U, 1},   {37U, -1},
+        {29U, -31}, {28U, -5},  {29U, -26}, {28U, -12},  {29U, -1},  {28U, -5},  {582U, 1},
+        {29U, -20}, {28U, 1},   {30U, -21}, {29U, -15},  {27U, -22}, {508U, 1},  {30U, -8},
+        {27U, 1},   {29U, 2},   {28U, -5},  {29U, -27},  {28U, -8},  {29U, -5},  {452U, -1},
+        {28U, -48}, {29U, -14}, {56U, -1},  {3555U, -1}, {57U, -2},  {28U, -2},  {29U, -7},
+        {30U, -2},  {445U, -1}, {29U, -8},  {28U, -37},  {28U, -26}, {478U, -1}, {28U, -6},
+        {29U, -3},  {28U, -2},  {508U, -1}, {28U, -25},  {28U, -18}, {29U, -17}, {28U, -19},
+        {405U, -1}, {28U, -16}, {29U, -13}, {28U, -3},   {29U, -13}, {420U, -1}, {28U, -11},
+        {28U, -11}, {29U, -19},
+    };
+
+    const InputEncoderFilterTestTrace run7_trace =
+        input_encoder_filter_test_replay(&filter, run7_packets, COUNT_OF(run7_packets), 1000U);
+    mu_assert_int_eq(7, (int)run7_trace.up_count);
+    mu_assert_int_eq(6, (int)run7_trace.down_count);
+    mu_assert_string_eq("UUUUUUUDDDDDD", run7_trace.sequence);
+
+    // Real forward capture that previously jumped back when idle_ms=100 split a 111 ms gap
+    // and burned momentum on a burst containing +1
+    input_encoder_filter_init(&filter, NULL);
+    const InputEncoderFilterTestPacket run8_packets[] = {
+        {0U, 1},    {34U, -1},  {28U, -7}, {45U, 1},   {246U, 1},  {80U, -1},  {28U, -21},
+        {29U, -24}, {28U, -51}, {173U, 1}, {27U, -1},  {28U, -21}, {111U, -1}, {29U, -19},
+        {58U, -1},  {28U, -14}, {61U, 1},  {111U, -1}, {29U, 1},   {28U, -26}, {28U, -34},
+        {237U, -1}, {29U, -25}, {41U, -1}, {29U, -88}, {123U, 1},  {55U, -26}, {28U, -35},
+        {162U, 1},  {57U, -30}, {243U, 1}, {135U, 1},  {163U, 1},
+    };
+
+    const InputEncoderFilterTestTrace run8_trace =
+        input_encoder_filter_test_replay(&filter, run8_packets, COUNT_OF(run8_packets), 1000U);
+    mu_assert_int_eq(9, (int)run8_trace.up_count);
+    mu_assert_int_eq(0, (int)run8_trace.down_count);
+    mu_assert_string_eq("UUUUUUUUU", run8_trace.sequence);
+}
+
 MU_TEST_SUITE(input_encoder_filter_test_suite) {
     MU_RUN_TEST(input_encoder_filter_test_post_ipa_five_up_five_down);
     MU_RUN_TEST(input_encoder_filter_test_forward_nine_clicks_with_exit_and_momentum);
@@ -288,6 +332,7 @@ MU_TEST_SUITE(input_encoder_filter_test_suite) {
     MU_RUN_TEST(input_encoder_filter_test_continuous_forward_spin_repeat);
     MU_RUN_TEST(input_encoder_filter_test_mid_burst_positive_bounce_and_momentum_cap);
     MU_RUN_TEST(input_encoder_filter_test_wraparound_passthrough_and_zero_delta);
+    MU_RUN_TEST(input_encoder_filter_test_aggressive_swipes_and_no_backjump);
 }
 
 int run_minunit_input_encoder_filter_test(void) {

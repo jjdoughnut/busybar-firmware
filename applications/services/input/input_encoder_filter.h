@@ -7,9 +7,10 @@
  * emit clean small deltas (+1 / -1):
  * - Positive entry (+1 out of idle) emits InputKeyUp immediately (0 ms lag)
  *   and suppresses subsequent chatter until the wheel is quiet for idle_ms.
- * - Negative entry buffers briefly (70 ms for a clean lone -1 or trailing +1
+ * - Negative entry buffers briefly (50 ms for a clean lone -1 or trailing +1
  *   exit edge, up to 100 ms for noisy chatter) so forward clicks that start
- *   with chatter but settle with a +1 exit edge still resolve as InputKeyUp.
+ *   with chatter but settle with a +1 exit edge or accumulate >= +2 forward
+ *   counts still resolve as InputKeyUp.
  * - During active upward scrolling (within momentum_ms of a confirmed +1 entry),
  *   at most one consecutive ambiguous heavy-chatter burst preserves upward
  *   direction; clean negative clicks always reverse immediately.
@@ -28,10 +29,10 @@ extern "C" {
 #endif
 
 /** Default quiet time (ms) required to finish a click burst and re-arm. */
-#define INPUT_ENCODER_FILTER_DEFAULT_IDLE_MS (200U)
+#define INPUT_ENCODER_FILTER_DEFAULT_IDLE_MS (150U)
 
 /** Default repeat interval (ms) during continuous turning (0 disables repeat). */
-#define INPUT_ENCODER_FILTER_DEFAULT_REPEAT_MS (250U)
+#define INPUT_ENCODER_FILTER_DEFAULT_REPEAT_MS (240U)
 
 /** Default upward momentum window (ms) for one ambiguous heavy-chatter burst (0 disables). */
 #define INPUT_ENCODER_FILTER_DEFAULT_MOMENTUM_MS (1400U)
@@ -92,6 +93,7 @@ typedef struct {
     uint32_t last_emit_ms; /**< Timestamp (ms) of the most recent emitted step */
     int16_t last_delta; /**< Most recent raw delta seen in the active burst */
     int16_t min_delta; /**< Most negative raw delta seen in the active burst */
+    int32_t positive_delta_sum; /**< Sum of positive raw deltas seen in the active burst */
     uint32_t packet_count; /**< Number of raw packets seen in the active burst */
     int8_t last_confirmed_dir; /**< Direction of the last confirmed click: -1, 0, or +1 */
     uint32_t last_confirmed_ms; /**< Timestamp (ms) of the last confirmed click */
