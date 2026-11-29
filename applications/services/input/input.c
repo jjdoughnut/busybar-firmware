@@ -1,4 +1,4 @@
-#include "input.h"
+#include "input_i.h"
 #include "input_common_f64.h"
 
 #include <furi.h>
@@ -21,6 +21,7 @@
 #define INPUT_KEY_RELEASE(key) (1UL << (key + InputKeyMAX))
 
 #define INPUT_REQUEST_QUEUE_SIZE 4
+#define INPUT_ENCODER_QUEUE_SIZE 32
 
 /** Input pin state */
 typedef struct {
@@ -39,6 +40,12 @@ struct Input {
     FuriEventLoopTimer* switch_startup_timer;
     InputPinState* pin_states;
     volatile uint32_t sequence;
+
+    FuriMessageQueue* encoder_queue;
+    FuriEventLoopTimer* encoder_settle_timer;
+    FuriMutex* encoder_mutex;
+    FuriPubSub* encoder_debug_pubsub;
+    EncoderFilter encoder_filter;
 
 #ifndef SRV_INTERCOM
     size_t fallback_debounce_count;
@@ -190,6 +197,90 @@ static void input_custom_event_callback(uint32_t events, void* context) {
     }
 }
 
+static uint32_t input_now_ms(void) {
+    return (uint32_t)(((uint64_t)furi_get_tick() * 1000ULL) / furi_kernel_get_tick_frequency());
+}
+
+static void input_encoder_publish_debug(
+    Input* input,
+    InputEncoderDebugEventType type,
+    int32_t delta,
+    uint32_t now_ms) {
+    InputEncoderDebugEvent debug_event = {
+        .type = type,
+        .delta = delta,
+        .tick_ms = now_ms,
+    };
+    furi_pubsub_publish(input->encoder_debug_pubsub, &debug_event);
+}
+
+static void input_encoder_apply_result(
+    Input* input,
+    EncoderFilterResult result,
+    int32_t delta,
+    uint32_t now_ms) {
+    switch(result) {
+    case EncoderFilterResultEmitUp:
+        input_encoder_publish_debug(input, InputEncoderDebugEventEmitUp, delta, now_ms);
+        input_key_toggle(input, InputKeyUp);
+        break;
+    case EncoderFilterResultEmitDown:
+        input_encoder_publish_debug(input, InputEncoderDebugEventEmitDown, delta, now_ms);
+        input_key_toggle(input, InputKeyDown);
+        break;
+    case EncoderFilterResultDropCancel:
+        input_encoder_publish_debug(input, InputEncoderDebugEventDropCancel, delta, now_ms);
+        break;
+    case EncoderFilterResultDropReverse:
+        input_encoder_publish_debug(input, InputEncoderDebugEventDropReverse, delta, now_ms);
+        break;
+    case EncoderFilterResultNone:
+        break;
+    }
+}
+
+static void input_encoder_queue_callback(FuriEventLoopObject* object, void* context) {
+    Input* input = context;
+    furi_assert(object == input->encoder_queue);
+
+    int16_t delta = 0;
+    if(furi_message_queue_get(input->encoder_queue, &delta, 0) != FuriStatusOk) {
+        return;
+    }
+
+    const uint32_t now_ms = input_now_ms();
+    input_encoder_publish_debug(input, InputEncoderDebugEventRaw, delta, now_ms);
+
+    bool start_timer = false;
+    uint32_t settle_ms = 0;
+
+    furi_check(furi_mutex_acquire(input->encoder_mutex, FuriWaitForever) == FuriStatusOk);
+    const EncoderFilterResult result =
+        encoder_filter_feed(&input->encoder_filter, delta, now_ms, &start_timer);
+    settle_ms = input->encoder_filter.config.settle_ms;
+    furi_check(furi_mutex_release(input->encoder_mutex) == FuriStatusOk);
+
+    if(start_timer) {
+        const uint32_t ticks = furi_ms_to_ticks(settle_ms);
+        furi_event_loop_timer_start(input->encoder_settle_timer, ticks > 0 ? ticks : 1);
+    }
+
+    input_encoder_apply_result(input, result, delta, now_ms);
+}
+
+static void input_encoder_settle_timer_callback(void* context) {
+    Input* input = context;
+    const uint32_t now_ms = input_now_ms();
+
+    int32_t net_delta = 0;
+    furi_check(furi_mutex_acquire(input->encoder_mutex, FuriWaitForever) == FuriStatusOk);
+    const EncoderFilterResult result =
+        encoder_filter_flush(&input->encoder_filter, now_ms, &net_delta);
+    furi_check(furi_mutex_release(input->encoder_mutex) == FuriStatusOk);
+
+    input_encoder_apply_result(input, result, net_delta, now_ms);
+}
+
 #ifdef SRV_INTERCOM
 static void input_intercom_rx_callback(const void* data, size_t data_size, void* context) {
     furi_assert(context);
@@ -212,8 +303,8 @@ static void input_intercom_rx_callback(const void* data, size_t data_size, void*
         input_key_toggle(input, key);
 
     } else if(event->device == InputDeviceEncoder) {
-        const InputKey key = event->encoder_delta > 0 ? InputKeyUp : InputKeyDown;
-        input_key_toggle(input, key);
+        const int16_t delta = event->encoder_delta;
+        furi_message_queue_put(input->encoder_queue, &delta, 0);
     }
 }
 #else /* SRV_INTERCOM */
@@ -252,6 +343,13 @@ int32_t input_srv(void* p) {
     input->event_pubsub = furi_pubsub_alloc();
     input->event_loop = furi_event_loop_alloc();
 
+    input->encoder_queue = furi_message_queue_alloc(INPUT_ENCODER_QUEUE_SIZE, sizeof(int16_t));
+    input->encoder_mutex = furi_mutex_alloc(FuriMutexTypeNormal);
+    input->encoder_debug_pubsub = furi_pubsub_alloc();
+    encoder_filter_init(&input->encoder_filter, NULL);
+    input->encoder_settle_timer = furi_event_loop_timer_alloc(
+        input->event_loop, input_encoder_settle_timer_callback, FuriEventLoopTimerTypeOnce, input);
+
     furi_record_create(RECORD_INPUT_EVENTS, input->event_pubsub);
 
     input->pin_states = malloc(sizeof(InputPinState) * InputKeyMAX);
@@ -268,6 +366,12 @@ int32_t input_srv(void* p) {
 
     furi_event_loop_set_custom_event_callback(
         input->event_loop, input_custom_event_callback, input);
+    furi_event_loop_subscribe_message_queue(
+        input->event_loop,
+        input->encoder_queue,
+        FuriEventLoopEventIn,
+        input_encoder_queue_callback,
+        input);
 
     input->switch_pos = furi_state_alloc(sizeof(InputSwitchPosition));
     InputSwitchPosition position = InputSwitchPositionMAX;
@@ -323,4 +427,42 @@ void input_key_toggle(Input* input, InputKey key) {
 FuriState* input_get_switch_pos(Input* input) {
     furi_check(input);
     return input->switch_pos;
+}
+
+// ============
+// Internal API
+// ============
+
+void input_encoder_filter_get_status(Input* input, InputEncoderFilterStatus* status) {
+    furi_check(input);
+    furi_check(status);
+
+    furi_check(furi_mutex_acquire(input->encoder_mutex, FuriWaitForever) == FuriStatusOk);
+    status->config = input->encoder_filter.config;
+    status->emitted_count = input->encoder_filter.emitted_count;
+    status->dropped_cancel_count = input->encoder_filter.dropped_cancel_count;
+    status->dropped_reverse_count = input->encoder_filter.dropped_reverse_count;
+    furi_check(furi_mutex_release(input->encoder_mutex) == FuriStatusOk);
+}
+
+void input_encoder_filter_set_config(Input* input, const EncoderFilterConfig* config) {
+    furi_check(input);
+    furi_check(config);
+
+    furi_check(furi_mutex_acquire(input->encoder_mutex, FuriWaitForever) == FuriStatusOk);
+    encoder_filter_set_config(&input->encoder_filter, config);
+    furi_check(furi_mutex_release(input->encoder_mutex) == FuriStatusOk);
+}
+
+void input_encoder_filter_reset_defaults(Input* input) {
+    furi_check(input);
+
+    furi_check(furi_mutex_acquire(input->encoder_mutex, FuriWaitForever) == FuriStatusOk);
+    encoder_filter_init(&input->encoder_filter, NULL);
+    furi_check(furi_mutex_release(input->encoder_mutex) == FuriStatusOk);
+}
+
+FuriPubSub* input_get_encoder_debug_pubsub(Input* input) {
+    furi_check(input);
+    return input->encoder_debug_pubsub;
 }

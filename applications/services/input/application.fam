@@ -4,10 +4,10 @@ App(
     apptype=FlipperAppType.SERVICE,
     entry_point="input_srv",
     cdefines=["SRV_INPUT"],
-    stack_size=1 * 1024,
+    stack_size=2 * 1024,
     order=60,
     targets=["f20", "f21", "f22"],
-    sources=["input.c"],
+    sources=["input.c", "encoder_filter.c"],
     sdk_headers=["input.h"],
     provides=["input_command"],
 )
