@@ -1,14 +1,20 @@
 /**
  * @file input_encoder_filter.h
- * @brief Two-stage software filter for noisy or bouncing quadrature rotary encoders.
+ * @brief Burst-collapsing directional heuristic filter for chattering rotary encoders.
  *
- * Filters raw signed encoder delta packets coming from the input controller:
- * - Stage 1 (settle window): counts incoming packets by sign (+1 / -1) over a fixed
- *   millisecond window so mid-detent contact bounces cancel out while preserving 1:1
- *   step scaling during fast rotation.
- * - Stage 2 (reversal guard): suppresses opposite-direction spikes that occur within
- *   a cooldown window after an emitted step unless enough consecutive opposite steps
- *   confirm an intentional reversal.
+ * Designed for rotary encoders whose hardware contact chatter produces large
+ * unidirectional negative count spikes while valid detent transitions still
+ * emit clean small deltas (+1 / -1):
+ * - Positive entry (+1 out of idle) emits InputKeyUp immediately (0 ms lag)
+ *   and suppresses subsequent chatter until the wheel is quiet for idle_ms.
+ * - Negative entry buffers briefly (70 ms for a clean lone -1 or trailing +1
+ *   exit edge, up to 100 ms for noisy chatter) so forward clicks that start
+ *   with chatter but settle with a +1 exit edge still resolve as InputKeyUp.
+ * - During active upward scrolling (within momentum_ms of a confirmed +1 entry),
+ *   at most one consecutive ambiguous heavy-chatter burst preserves upward
+ *   direction; clean negative clicks always reverse immediately.
+ * - During continuous turning without an idle_ms pause, repeats one step every
+ *   repeat_ms in the latched direction.
  *
  * Instances are not internally synchronized and must be accessed from a single thread.
  */
@@ -21,44 +27,42 @@
 extern "C" {
 #endif
 
-/** Default settle window duration in milliseconds. */
-#define INPUT_ENCODER_FILTER_DEFAULT_SETTLE_MS (30U)
+/** Default quiet time (ms) required to finish a click burst and re-arm. */
+#define INPUT_ENCODER_FILTER_DEFAULT_IDLE_MS (200U)
 
-/** Default reversal lockout cooldown in milliseconds. */
-#define INPUT_ENCODER_FILTER_DEFAULT_REVERSAL_LOCKOUT_MS (200U)
+/** Default repeat interval (ms) during continuous turning (0 disables repeat). */
+#define INPUT_ENCODER_FILTER_DEFAULT_REPEAT_MS (250U)
 
-/** Default consecutive opposite steps required to override an active reversal lockout. */
-#define INPUT_ENCODER_FILTER_DEFAULT_REVERSAL_CONFIRM_STEPS (2U)
+/** Default upward momentum window (ms) for one ambiguous heavy-chatter burst (0 disables). */
+#define INPUT_ENCODER_FILTER_DEFAULT_MOMENTUM_MS (1400U)
 
-/** Maximum allowed settle window duration in milliseconds. */
-#define INPUT_ENCODER_FILTER_MAX_SETTLE_MS (500U)
+/** Maximum allowed idle quiet time in milliseconds. */
+#define INPUT_ENCODER_FILTER_MAX_IDLE_MS (1000U)
 
-/** Maximum allowed reversal lockout cooldown in milliseconds. */
-#define INPUT_ENCODER_FILTER_MAX_REVERSAL_LOCKOUT_MS (2000U)
+/** Maximum allowed continuous repeat interval in milliseconds. */
+#define INPUT_ENCODER_FILTER_MAX_REPEAT_MS (2000U)
 
-/** Maximum allowed consecutive confirmation steps for immediate reversal. */
-#define INPUT_ENCODER_FILTER_MAX_REVERSAL_CONFIRM_STEPS (10U)
+/** Maximum allowed upward momentum window in milliseconds. */
+#define INPUT_ENCODER_FILTER_MAX_MOMENTUM_MS (3000U)
 
 /**
  * @brief Runtime configuration for an InputEncoderFilter instance.
  */
 typedef struct {
-    uint32_t settle_ms; /**< Fixed window (ms) to accumulate packet signs; 0 evaluates immediately */
+    uint32_t idle_ms; /**< Quiet time (ms) to end a burst; 0 disables filter (stock pass-through) */
+    uint32_t repeat_ms; /**< Repeat interval (ms) during continuous turning; 0 disables repeat */
     uint32_t
-        reversal_lockout_ms; /**< Cooldown (ms) guarding against opposite-direction glitches; 0 disables */
-    uint8_t
-        reversal_confirm_steps; /**< Opposite steps needed to flip before lockout expires; 0 for strict time lockout */
+        momentum_ms; /**< Window (ms) to preserve UP across one heavy-chatter burst; 0 disables */
 } InputEncoderFilterConfig;
 
 /**
  * @brief Outcome of feeding or flushing an InputEncoderFilter.
  */
 typedef enum {
-    InputEncoderFilterResultNone, /**< Buffered in settle window or no active window to flush */
-    InputEncoderFilterResultEmitUp, /**< Emit one or more upward (positive) encoder steps */
-    InputEncoderFilterResultEmitDown, /**< Emit one or more downward (negative) encoder steps */
-    InputEncoderFilterResultDropCancel, /**< Settle window packet signs canceled out to zero */
-    InputEncoderFilterResultDropReverse, /**< All opposite-direction steps were suppressed by reversal guard */
+    InputEncoderFilterResultNone, /**< Buffering pending burst or idle timer completed */
+    InputEncoderFilterResultEmitUp, /**< Emit one upward (positive) encoder step */
+    InputEncoderFilterResultEmitDown, /**< Emit one downward (negative) encoder step */
+    InputEncoderFilterResultDropChatter, /**< Swallowed chatter packet inside an active burst */
     InputEncoderFilterResultMax, /**< Enum upper bound for validation and table sizing */
 } InputEncoderFilterResult;
 
@@ -67,9 +71,10 @@ typedef enum {
  */
 typedef struct {
     InputEncoderFilterResult result; /**< Classification of this filter step */
-    uint32_t step_count; /**< Number of steps to emit (non-zero only for EmitUp/EmitDown) */
-    int32_t net_steps; /**< Signed net packet count evaluated before direction gating */
-    bool should_start_timer; /**< True when the caller must start a one-shot settle timer for settle_ms */
+    uint32_t step_count; /**< Number of steps to emit (1 for EmitUp/EmitDown, 0 otherwise) */
+    int32_t detail; /**< Signed delta or latched direction metadata for diagnostics */
+    uint32_t timer_ms; /**< Next one-shot timer period in ms (0 stops timer) */
+    bool should_update_timer; /**< True when caller must apply timer_ms to its one-shot timer */
 } InputEncoderFilterOutput;
 
 /**
@@ -79,15 +84,20 @@ typedef struct {
  */
 typedef struct {
     InputEncoderFilterConfig config; /**< Active filter configuration */
-    int32_t pending_steps; /**< Signed packet count accumulated during the current settle window */
-    bool is_settle_active; /**< True while a settle window is open awaiting flush */
-    int8_t last_dir; /**< Last accepted rotation direction: -1, 0 (none yet), or +1 */
-    uint32_t last_emit_ms; /**< Timestamp (ms) of the last emitted step */
-    uint8_t reverse_streak; /**< Consecutive opposite steps seen during active reversal lockout */
+    bool is_burst_active; /**< True while a click/spin burst is active */
+    bool is_emitted; /**< True once the active burst has emitted its initial step */
+    int8_t latched_dir; /**< Latched direction for the active burst: -1, 0, or +1 */
+    uint32_t burst_start_ms; /**< Timestamp (ms) of the first packet in the active burst */
+    uint32_t last_packet_ms; /**< Timestamp (ms) of the latest raw packet in the active burst */
+    uint32_t last_emit_ms; /**< Timestamp (ms) of the most recent emitted step */
+    int16_t last_delta; /**< Most recent raw delta seen in the active burst */
+    int16_t min_delta; /**< Most negative raw delta seen in the active burst */
+    uint32_t packet_count; /**< Number of raw packets seen in the active burst */
+    int8_t last_confirmed_dir; /**< Direction of the last confirmed click: -1, 0, or +1 */
+    uint32_t last_confirmed_ms; /**< Timestamp (ms) of the last confirmed click */
+    bool is_momentum_used; /**< True if momentum already rescued one consecutive chatter burst */
     uint32_t emitted_count; /**< Total emitted steps since initialization */
-    uint32_t dropped_cancel_count; /**< Total settle windows canceled to zero since initialization */
-    uint32_t
-        dropped_reverse_count; /**< Total opposite steps dropped by reversal guard since initialization */
+    uint32_t dropped_chatter_count; /**< Total chatter packets dropped since initialization */
 } InputEncoderFilter;
 
 /**
@@ -108,7 +118,7 @@ void input_encoder_filter_init(
     const InputEncoderFilterConfig* config);
 
 /**
- * @brief Reset transient window and direction-lock state while preserving configuration and statistics.
+ * @brief Reset transient burst and momentum state while preserving configuration and statistics.
  *
  * @param[in,out] instance pointer to the filter instance
  */
@@ -127,27 +137,30 @@ void input_encoder_filter_set_config(
 /**
  * @brief Feed one raw signed encoder delta packet into the filter.
  *
- * Packets are counted by sign (+1 for delta > 0, -1 for delta < 0) to match stock
- * 1-step-per-packet scaling. When settle_ms > 0, the first packet of a window sets
- * output.should_start_timer to true and buffers the count until input_encoder_filter_flush()
- * is called. When settle_ms == 0, the direction-reversal guard is evaluated immediately.
+ * When idle_ms == 0, every non-zero packet emits one step immediately in its own sign.
+ * Otherwise, positive-entry bursts emit immediately and suppress chatter until idle_ms
+ * of silence, while negative-entry bursts briefly inspect trailing edges before emitting.
+ * When output.should_update_timer is true, the caller must restart its one-shot timer for
+ * output.timer_ms milliseconds (or stop it if output.timer_ms == 0).
  *
  * @param[in,out] instance pointer to the filter instance
  * @param[in] delta raw signed encoder delta from hardware (0 is ignored)
  * @param[in] now_ms current monotonic timestamp in milliseconds
- * @returns filter decision, step count to emit, and timer start flag
+ * @returns filter decision, step count, and timer update instructions
  */
 InputEncoderFilterOutput
     input_encoder_filter_feed(InputEncoderFilter* instance, int16_t delta, uint32_t now_ms);
 
 /**
- * @brief Finalize the active settle window and evaluate the direction-reversal guard.
+ * @brief Handle expiration of the one-shot burst/decision timer.
  *
- * Safe to call when no settle window is active (returns InputEncoderFilterResultNone).
+ * If a negative-entry burst is still pending decision, resolves and emits its direction
+ * and arms the remaining quiet-time guard if needed. Once the burst has already emitted
+ * and the quiet-time guard expires, closes the burst and re-arms for the next click.
  *
  * @param[in,out] instance pointer to the filter instance
  * @param[in] now_ms current monotonic timestamp in milliseconds
- * @returns filter decision and exact number of steps to emit in the winning direction
+ * @returns filter decision, step count, and timer update instructions
  */
 InputEncoderFilterOutput input_encoder_filter_flush(InputEncoderFilter* instance, uint32_t now_ms);
 

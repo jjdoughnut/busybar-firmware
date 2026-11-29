@@ -3,11 +3,90 @@
 #include <furi.h>
 #include <string.h>
 
+/** Short decision wait (ms) for a lone clean -1 or trailing +1 exit edge (~2.5 QEI ticks). */
+#define INPUT_ENCODER_FILTER_EARLY_DECIDE_MS (70U)
+
+/** Quiet wait (ms) before deciding a noisy negative-entry burst (~5.5 QEI ticks). */
+#define INPUT_ENCODER_FILTER_NOISY_DECIDE_MS (160U)
+
+/** Negative delta magnitude at or below which a packet indicates contact chatter. */
+#define INPUT_ENCODER_FILTER_CHATTER_DELTA_THRESHOLD (-4)
+
+static uint32_t input_encoder_filter_min_u32(uint32_t first, uint32_t second) {
+    return (first < second) ? first : second;
+}
+
+static uint32_t input_encoder_filter_pending_timer_ms(const InputEncoderFilter* instance) {
+    furi_assert(instance);
+
+    uint32_t delay_ms = 0U;
+    if(instance->config.idle_ms > 0U) {
+        const bool is_clean_single_down =
+            (instance->packet_count == 1U && instance->last_delta == -1);
+        const bool has_positive_exit = (instance->last_delta > 0);
+
+        if(is_clean_single_down || has_positive_exit) {
+            delay_ms = input_encoder_filter_min_u32(
+                INPUT_ENCODER_FILTER_EARLY_DECIDE_MS, instance->config.idle_ms);
+        } else {
+            delay_ms = input_encoder_filter_min_u32(
+                INPUT_ENCODER_FILTER_NOISY_DECIDE_MS, instance->config.idle_ms);
+        }
+    }
+
+    return delay_ms;
+}
+
+static int8_t
+    input_encoder_filter_decide_pending_direction(InputEncoderFilter* instance, uint32_t now_ms) {
+    furi_assert(instance);
+
+    int8_t chosen_dir = -1;
+
+    if(instance->last_delta > 0) {
+        // Clean forward exit edge after mid-click chatter.
+        // Emit UP, but do not refresh confirmed UP momentum from an exit-only guess.
+        chosen_dir = 1;
+        instance->is_momentum_used = false;
+    } else {
+        const bool is_heavy_chatter =
+            (instance->min_delta <= INPUT_ENCODER_FILTER_CHATTER_DELTA_THRESHOLD);
+        const uint32_t since_confirmed_ms = instance->burst_start_ms - instance->last_confirmed_ms;
+
+        if(instance->config.momentum_ms > 0U && is_heavy_chatter &&
+           instance->last_confirmed_dir == 1 && !instance->is_momentum_used &&
+           since_confirmed_ms < instance->config.momentum_ms) {
+            chosen_dir = 1;
+            instance->is_momentum_used = true;
+        } else {
+            chosen_dir = -1;
+            instance->last_confirmed_dir = -1;
+            instance->last_confirmed_ms = now_ms;
+            instance->is_momentum_used = false;
+        }
+    }
+
+    return chosen_dir;
+}
+
+static InputEncoderFilterOutput
+    input_encoder_filter_make_emit(int8_t dir, int32_t detail, uint32_t timer_ms) {
+    const InputEncoderFilterOutput output = {
+        .result = (dir > 0) ? InputEncoderFilterResultEmitUp : InputEncoderFilterResultEmitDown,
+        .step_count = 1U,
+        .detail = detail,
+        .timer_ms = timer_ms,
+        .should_update_timer = true,
+    };
+
+    return output;
+}
+
 InputEncoderFilterConfig input_encoder_filter_default_config(void) {
     const InputEncoderFilterConfig config = {
-        .settle_ms = INPUT_ENCODER_FILTER_DEFAULT_SETTLE_MS,
-        .reversal_lockout_ms = INPUT_ENCODER_FILTER_DEFAULT_REVERSAL_LOCKOUT_MS,
-        .reversal_confirm_steps = INPUT_ENCODER_FILTER_DEFAULT_REVERSAL_CONFIRM_STEPS,
+        .idle_ms = INPUT_ENCODER_FILTER_DEFAULT_IDLE_MS,
+        .repeat_ms = INPUT_ENCODER_FILTER_DEFAULT_REPEAT_MS,
+        .momentum_ms = INPUT_ENCODER_FILTER_DEFAULT_MOMENTUM_MS,
     };
 
     return config;
@@ -16,11 +95,18 @@ InputEncoderFilterConfig input_encoder_filter_default_config(void) {
 void input_encoder_filter_reset_state(InputEncoderFilter* instance) {
     furi_check(instance);
 
-    instance->pending_steps = 0;
-    instance->is_settle_active = false;
-    instance->last_dir = 0;
-    instance->last_emit_ms = 0;
-    instance->reverse_streak = 0;
+    instance->is_burst_active = false;
+    instance->is_emitted = false;
+    instance->latched_dir = 0;
+    instance->burst_start_ms = 0U;
+    instance->last_packet_ms = 0U;
+    instance->last_emit_ms = 0U;
+    instance->last_delta = 0;
+    instance->min_delta = 0;
+    instance->packet_count = 0U;
+    instance->last_confirmed_dir = 0;
+    instance->last_confirmed_ms = 0U;
+    instance->is_momentum_used = false;
 }
 
 void input_encoder_filter_init(
@@ -46,84 +132,16 @@ void input_encoder_filter_set_config(
     input_encoder_filter_reset_state(instance);
 }
 
-static bool input_encoder_filter_accept_single_step(
-    InputEncoderFilter* instance,
-    int8_t dir,
-    uint32_t now_ms) {
-    furi_assert(instance);
-    furi_assert(dir == 1 || dir == -1);
-
-    bool is_accepted = false;
-
-    if(instance->last_dir == 0 || dir == instance->last_dir) {
-        instance->reverse_streak = 0;
-        is_accepted = true;
-    } else {
-        const uint32_t elapsed_ms = now_ms - instance->last_emit_ms;
-        if(elapsed_ms >= instance->config.reversal_lockout_ms) {
-            instance->reverse_streak = 0;
-            is_accepted = true;
-        } else if(instance->config.reversal_confirm_steps > 0) {
-            instance->reverse_streak++;
-            if(instance->reverse_streak >= instance->config.reversal_confirm_steps) {
-                instance->reverse_streak = 0;
-                is_accepted = true;
-            }
-        }
-    }
-
-    if(is_accepted) {
-        instance->last_dir = dir;
-        instance->last_emit_ms = now_ms;
-        instance->emitted_count++;
-    } else {
-        instance->dropped_reverse_count++;
-    }
-
-    return is_accepted;
-}
-
-static InputEncoderFilterOutput input_encoder_filter_evaluate_steps(
-    InputEncoderFilter* instance,
-    int32_t net_steps,
-    uint32_t now_ms) {
-    furi_assert(instance);
-    furi_assert(net_steps != 0);
-
-    const int8_t dir = (net_steps > 0) ? 1 : -1;
-    const uint32_t total_steps = (uint32_t)((net_steps > 0) ? net_steps : -net_steps);
-    uint32_t emitted_steps = 0;
-
-    for(uint32_t i = 0; i < total_steps; i++) {
-        if(input_encoder_filter_accept_single_step(instance, dir, now_ms)) {
-            emitted_steps++;
-        }
-    }
-
-    InputEncoderFilterOutput output = {
-        .result = InputEncoderFilterResultDropReverse,
-        .step_count = emitted_steps,
-        .net_steps = net_steps,
-        .should_start_timer = false,
-    };
-
-    if(emitted_steps > 0) {
-        output.result = (dir > 0) ? InputEncoderFilterResultEmitUp :
-                                    InputEncoderFilterResultEmitDown;
-    }
-
-    return output;
-}
-
 InputEncoderFilterOutput
     input_encoder_filter_feed(InputEncoderFilter* instance, int16_t delta, uint32_t now_ms) {
     furi_check(instance);
 
     InputEncoderFilterOutput output = {
         .result = InputEncoderFilterResultNone,
-        .step_count = 0,
-        .net_steps = 0,
-        .should_start_timer = false,
+        .step_count = 0U,
+        .detail = delta,
+        .timer_ms = 0U,
+        .should_update_timer = false,
     };
 
     do {
@@ -131,18 +149,90 @@ InputEncoderFilterOutput
             break;
         }
 
-        const int32_t step = (delta > 0) ? 1 : -1;
-
-        if(instance->config.settle_ms == 0) {
-            output = input_encoder_filter_evaluate_steps(instance, step, now_ms);
+        if(instance->config.idle_ms == 0U) {
+            const int8_t dir = (delta > 0) ? 1 : -1;
+            instance->emitted_count++;
+            output = input_encoder_filter_make_emit(dir, delta, 0U);
             break;
         }
 
-        instance->pending_steps += step;
-        if(!instance->is_settle_active) {
-            instance->is_settle_active = true;
-            output.should_start_timer = true;
+        if(instance->is_burst_active &&
+           (now_ms - instance->last_packet_ms) >= instance->config.idle_ms) {
+            instance->is_burst_active = false;
+            instance->is_emitted = false;
         }
+
+        if(!instance->is_burst_active) {
+            instance->is_burst_active = true;
+            instance->burst_start_ms = now_ms;
+            instance->last_packet_ms = now_ms;
+            instance->last_delta = delta;
+            instance->min_delta = delta;
+            instance->packet_count = 1U;
+
+            if(delta > 0) {
+                instance->is_emitted = true;
+                instance->latched_dir = 1;
+                instance->last_emit_ms = now_ms;
+                instance->last_confirmed_dir = 1;
+                instance->last_confirmed_ms = now_ms;
+                instance->is_momentum_used = false;
+                instance->emitted_count++;
+                output = input_encoder_filter_make_emit(1, delta, instance->config.idle_ms);
+            } else {
+                instance->is_emitted = false;
+                instance->latched_dir = 0;
+                output.timer_ms = input_encoder_filter_pending_timer_ms(instance);
+                output.should_update_timer = true;
+            }
+            break;
+        }
+
+        // Continuation of an active burst
+        instance->last_packet_ms = now_ms;
+        instance->last_delta = delta;
+        instance->packet_count++;
+        if(delta < instance->min_delta) {
+            instance->min_delta = delta;
+        }
+
+        if(instance->is_emitted) {
+            if(instance->config.repeat_ms > 0U &&
+               (now_ms - instance->last_emit_ms) >= instance->config.repeat_ms) {
+                instance->last_emit_ms = now_ms;
+                if(instance->latched_dir > 0 && instance->last_confirmed_dir == 1) {
+                    instance->last_confirmed_ms = now_ms;
+                }
+                instance->emitted_count++;
+                output = input_encoder_filter_make_emit(
+                    instance->latched_dir, instance->latched_dir, instance->config.idle_ms);
+            } else {
+                instance->dropped_chatter_count++;
+                output.result = InputEncoderFilterResultDropChatter;
+                output.timer_ms = instance->config.idle_ms;
+                output.should_update_timer = true;
+            }
+            break;
+        }
+
+        // Negative-entry burst still pending decision during continuous turning
+        if(instance->config.repeat_ms > 0U &&
+           (now_ms - instance->burst_start_ms) >= instance->config.repeat_ms) {
+            const int8_t chosen_dir =
+                input_encoder_filter_decide_pending_direction(instance, now_ms);
+            instance->is_emitted = true;
+            instance->latched_dir = chosen_dir;
+            instance->last_emit_ms = now_ms;
+            instance->emitted_count++;
+            output =
+                input_encoder_filter_make_emit(chosen_dir, chosen_dir, instance->config.idle_ms);
+            break;
+        }
+
+        instance->dropped_chatter_count++;
+        output.result = InputEncoderFilterResultDropChatter;
+        output.timer_ms = input_encoder_filter_pending_timer_ms(instance);
+        output.should_update_timer = true;
     } while(false);
 
     return output;
@@ -154,27 +244,44 @@ InputEncoderFilterOutput
 
     InputEncoderFilterOutput output = {
         .result = InputEncoderFilterResultNone,
-        .step_count = 0,
-        .net_steps = 0,
-        .should_start_timer = false,
+        .step_count = 0U,
+        .detail = 0,
+        .timer_ms = 0U,
+        .should_update_timer = false,
     };
 
     do {
-        if(!instance->is_settle_active) {
+        if(!instance->is_burst_active) {
             break;
         }
 
-        const int32_t net_steps = instance->pending_steps;
-        instance->pending_steps = 0;
-        instance->is_settle_active = false;
+        if(!instance->is_emitted) {
+            const int8_t chosen_dir =
+                input_encoder_filter_decide_pending_direction(instance, now_ms);
+            instance->is_emitted = true;
+            instance->latched_dir = chosen_dir;
+            instance->last_emit_ms = now_ms;
+            instance->emitted_count++;
 
-        if(net_steps == 0) {
-            instance->dropped_cancel_count++;
-            output.result = InputEncoderFilterResultDropCancel;
+            const uint32_t elapsed_ms = now_ms - instance->last_packet_ms;
+            uint32_t remaining_idle_ms = 0U;
+            if(elapsed_ms < instance->config.idle_ms) {
+                remaining_idle_ms = instance->config.idle_ms - elapsed_ms;
+            } else {
+                instance->is_burst_active = false;
+                instance->is_emitted = false;
+            }
+
+            output = input_encoder_filter_make_emit(
+                chosen_dir, instance->last_delta, remaining_idle_ms);
             break;
         }
 
-        output = input_encoder_filter_evaluate_steps(instance, net_steps, now_ms);
+        // Quiet guard expired after the burst already emitted
+        instance->is_burst_active = false;
+        instance->is_emitted = false;
+        output.should_update_timer = true;
+        output.timer_ms = 0U;
     } while(false);
 
     return output;

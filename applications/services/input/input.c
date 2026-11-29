@@ -170,14 +170,14 @@ static uint32_t input_now_ms(void) {
 static void input_encoder_publish_debug(
     Input* instance,
     InputEncoderDebugEventType type,
-    int32_t net_steps,
+    int32_t detail,
     uint32_t step_count,
     uint32_t now_ms) {
     furi_assert(instance);
 
     InputEncoderDebugEvent debug_event = {
         .type = type,
-        .net_steps = net_steps,
+        .detail = detail,
         .step_count = step_count,
         .tick_ms = now_ms,
     };
@@ -193,8 +193,7 @@ static void input_encoder_emit_steps(
     furi_assert(instance);
     furi_assert(output);
 
-    input_encoder_publish_debug(
-        instance, debug_type, output->net_steps, output->step_count, now_ms);
+    input_encoder_publish_debug(instance, debug_type, output->detail, output->step_count, now_ms);
 
     const uint32_t toggle_events = INPUT_KEY_PRESS(key) | INPUT_KEY_RELEASE(key);
     for(uint32_t i = 0; i < output->step_count; i++) {
@@ -232,28 +231,19 @@ static void input_encoder_result_emit_down_handler(
         instance, InputKeyDown, InputEncoderDebugEventTypeEmitDown, output, now_ms);
 }
 
-static void input_encoder_result_drop_cancel_handler(
+static void input_encoder_result_drop_chatter_handler(
     Input* instance,
     const InputEncoderFilterOutput* output,
     uint32_t now_ms) {
     input_encoder_publish_debug(
-        instance, InputEncoderDebugEventTypeDropCancel, output->net_steps, 0, now_ms);
-}
-
-static void input_encoder_result_drop_reverse_handler(
-    Input* instance,
-    const InputEncoderFilterOutput* output,
-    uint32_t now_ms) {
-    input_encoder_publish_debug(
-        instance, InputEncoderDebugEventTypeDropReverse, output->net_steps, 0, now_ms);
+        instance, InputEncoderDebugEventTypeDropChatter, output->detail, 0U, now_ms);
 }
 
 static const InputEncoderResultHandler input_encoder_result_handlers[] = {
     [InputEncoderFilterResultNone] = input_encoder_result_none_handler,
     [InputEncoderFilterResultEmitUp] = input_encoder_result_emit_up_handler,
     [InputEncoderFilterResultEmitDown] = input_encoder_result_emit_down_handler,
-    [InputEncoderFilterResultDropCancel] = input_encoder_result_drop_cancel_handler,
-    [InputEncoderFilterResultDropReverse] = input_encoder_result_drop_reverse_handler,
+    [InputEncoderFilterResultDropChatter] = input_encoder_result_drop_chatter_handler,
 };
 static_assert(COUNT_OF(input_encoder_result_handlers) == InputEncoderFilterResultMax);
 
@@ -264,6 +254,15 @@ static void input_encoder_apply_output(
     furi_assert(instance);
     furi_assert(output);
     furi_check(output->result < InputEncoderFilterResultMax);
+
+    if(output->should_update_timer) {
+        if(output->timer_ms > 0U) {
+            const uint32_t ticks = furi_ms_to_ticks(output->timer_ms);
+            furi_event_loop_timer_start(instance->encoder_settle_timer, ticks > 0U ? ticks : 1U);
+        } else {
+            furi_event_loop_timer_stop(instance->encoder_settle_timer);
+        }
+    }
 
     input_encoder_result_handlers[output->result](instance, output, now_ms);
 }
@@ -276,16 +275,10 @@ static void input_encoder_queue_callback(FuriEventLoopObject* object, void* cont
     int16_t delta = 0;
     if(furi_message_queue_get(instance->encoder_queue, &delta, 0) == FuriStatusOk) {
         const uint32_t now_ms = input_now_ms();
-        input_encoder_publish_debug(instance, InputEncoderDebugEventTypeRaw, delta, 0, now_ms);
+        input_encoder_publish_debug(instance, InputEncoderDebugEventTypeRaw, delta, 0U, now_ms);
 
         const InputEncoderFilterOutput output =
             input_encoder_filter_feed(&instance->encoder_filter, delta, now_ms);
-
-        if(output.should_start_timer) {
-            const uint32_t ticks = furi_ms_to_ticks(instance->encoder_filter.config.settle_ms);
-            furi_event_loop_timer_start(instance->encoder_settle_timer, ticks > 0 ? ticks : 1);
-        }
-
         input_encoder_apply_output(instance, &output, now_ms);
     }
 }
@@ -312,8 +305,7 @@ static void
 
     out_status->config = instance->encoder_filter.config;
     out_status->emitted_count = instance->encoder_filter.emitted_count;
-    out_status->dropped_cancel_count = instance->encoder_filter.dropped_cancel_count;
-    out_status->dropped_reverse_count = instance->encoder_filter.dropped_reverse_count;
+    out_status->dropped_chatter_count = instance->encoder_filter.dropped_chatter_count;
 }
 
 static void

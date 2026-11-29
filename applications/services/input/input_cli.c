@@ -15,7 +15,7 @@ static void input_cli_print_usage(PipeSide* pipe, void* context) {
     printf("\tdump - Dumps incoming input events\r\n");
     printf("\tsend <key> <type> - Inject input\r\n");
     printf("\tenc status - Show encoder filter settings and stats\r\n");
-    printf("\tenc set <settle_ms> <lockout_ms> <confirm_steps> - Tune encoder filter live\r\n");
+    printf("\tenc set <idle_ms> <repeat_ms> <momentum_ms> - Tune encoder filter live\r\n");
     printf("\tenc off - Disable encoder filter (stock pass-through)\r\n");
     printf("\tenc reset - Restore default encoder filter settings and clear stats\r\n");
     printf("\tenc log - Stream raw encoder deltas and filter decisions\r\n");
@@ -99,8 +99,7 @@ static const char* const input_cli_encoder_event_names[] = {
     [InputEncoderDebugEventTypeRaw] = "RAW",
     [InputEncoderDebugEventTypeEmitUp] = "EMIT UP",
     [InputEncoderDebugEventTypeEmitDown] = "EMIT DOWN",
-    [InputEncoderDebugEventTypeDropCancel] = "DROP CANCEL",
-    [InputEncoderDebugEventTypeDropReverse] = "DROP REVERSE",
+    [InputEncoderDebugEventTypeDropChatter] = "DROP CHATTER",
 };
 static_assert(COUNT_OF(input_cli_encoder_event_names) == InputEncoderDebugEventTypeMax);
 
@@ -116,13 +115,12 @@ static void input_cli_encoder_print_status(Input* instance) {
     input_get_encoder_filter_status(instance, &status);
 
     printf("Encoder filter:\r\n");
-    printf("  settle_ms:     %" PRIu32 "\r\n", status.config.settle_ms);
-    printf("  lockout_ms:    %" PRIu32 "\r\n", status.config.reversal_lockout_ms);
-    printf("  confirm_steps: %u\r\n", (unsigned int)status.config.reversal_confirm_steps);
+    printf("  idle_ms:     %" PRIu32 "\r\n", status.config.idle_ms);
+    printf("  repeat_ms:   %" PRIu32 "\r\n", status.config.repeat_ms);
+    printf("  momentum_ms: %" PRIu32 "\r\n", status.config.momentum_ms);
     printf("Stats:\r\n");
     printf("  emitted:         %" PRIu32 "\r\n", status.emitted_count);
-    printf("  dropped_cancel:  %" PRIu32 "\r\n", status.dropped_cancel_count);
-    printf("  dropped_reverse: %" PRIu32 "\r\n", status.dropped_reverse_count);
+    printf("  dropped_chatter: %" PRIu32 "\r\n", status.dropped_chatter_count);
 }
 
 static void input_cli_encoder_debug_callback(const void* value, void* context) {
@@ -154,19 +152,19 @@ static void input_cli_encoder_log(PipeSide* pipe, Input* instance) {
             has_prev = true;
             prev_tick_ms = event.tick_ms;
 
-            if(event.step_count > 0) {
+            if(event.step_count > 0U) {
                 printf(
-                    "[+%4" PRIu32 "ms] %-12s net=%+" PRId32 " steps=%" PRIu32 "\r\n",
+                    "[+%4" PRIu32 "ms] %-12s steps=%" PRIu32 " (delta=%+" PRId32 ")\r\n",
                     dt_ms,
                     input_cli_encoder_get_event_name(event.type),
-                    event.net_steps,
-                    event.step_count);
+                    event.step_count,
+                    event.detail);
             } else {
                 printf(
                     "[+%4" PRIu32 "ms] %-12s delta=%+" PRId32 "\r\n",
                     dt_ms,
                     input_cli_encoder_get_event_name(event.type),
-                    event.net_steps);
+                    event.detail);
             }
             fflush(stdout);
         }
@@ -181,38 +179,35 @@ static bool input_cli_encoder_set_config(Input* instance, FuriString* args) {
     furi_assert(args);
 
     bool is_handled = false;
-    int settle_ms = 0;
-    int lockout_ms = 0;
-    int confirm_steps = 0;
+    int idle_ms = 0;
+    int repeat_ms = 0;
+    int momentum_ms = 0;
 
     do {
-        if(!args_read_int_and_trim(args, &settle_ms) ||
-           !args_read_int_and_trim(args, &lockout_ms) ||
-           !args_read_int_and_trim(args, &confirm_steps)) {
+        if(!args_read_int_and_trim(args, &idle_ms) || !args_read_int_and_trim(args, &repeat_ms) ||
+           !args_read_int_and_trim(args, &momentum_ms)) {
             break;
         }
 
         const bool is_valid =
-            (settle_ms >= 0 && (uint32_t)settle_ms <= INPUT_ENCODER_FILTER_MAX_SETTLE_MS) &&
-            (lockout_ms >= 0 &&
-             (uint32_t)lockout_ms <= INPUT_ENCODER_FILTER_MAX_REVERSAL_LOCKOUT_MS) &&
-            (confirm_steps >= 0 &&
-             (uint32_t)confirm_steps <= INPUT_ENCODER_FILTER_MAX_REVERSAL_CONFIRM_STEPS);
+            (idle_ms >= 0 && (uint32_t)idle_ms <= INPUT_ENCODER_FILTER_MAX_IDLE_MS) &&
+            (repeat_ms >= 0 && (uint32_t)repeat_ms <= INPUT_ENCODER_FILTER_MAX_REPEAT_MS) &&
+            (momentum_ms >= 0 && (uint32_t)momentum_ms <= INPUT_ENCODER_FILTER_MAX_MOMENTUM_MS);
 
         if(!is_valid) {
             printf(
-                "Out of range: settle_ms 0..%u, lockout_ms 0..%u, confirm_steps 0..%u\r\n",
-                INPUT_ENCODER_FILTER_MAX_SETTLE_MS,
-                INPUT_ENCODER_FILTER_MAX_REVERSAL_LOCKOUT_MS,
-                INPUT_ENCODER_FILTER_MAX_REVERSAL_CONFIRM_STEPS);
+                "Out of range: idle_ms 0..%u, repeat_ms 0..%u, momentum_ms 0..%u\r\n",
+                INPUT_ENCODER_FILTER_MAX_IDLE_MS,
+                INPUT_ENCODER_FILTER_MAX_REPEAT_MS,
+                INPUT_ENCODER_FILTER_MAX_MOMENTUM_MS);
             is_handled = true;
             break;
         }
 
         const InputEncoderFilterConfig config = {
-            .settle_ms = (uint32_t)settle_ms,
-            .reversal_lockout_ms = (uint32_t)lockout_ms,
-            .reversal_confirm_steps = (uint8_t)confirm_steps,
+            .idle_ms = (uint32_t)idle_ms,
+            .repeat_ms = (uint32_t)repeat_ms,
+            .momentum_ms = (uint32_t)momentum_ms,
         };
         input_set_encoder_filter_config(instance, &config);
         input_cli_encoder_print_status(instance);
@@ -237,9 +232,9 @@ static void input_cli_command_enc(PipeSide* pipe, FuriString* args) {
             is_handled = true;
         } else if(furi_string_cmp_str(subcmd, "off") == 0) {
             const InputEncoderFilterConfig config = {
-                .settle_ms = 0,
-                .reversal_lockout_ms = 0,
-                .reversal_confirm_steps = 0,
+                .idle_ms = 0U,
+                .repeat_ms = 0U,
+                .momentum_ms = 0U,
             };
             input_set_encoder_filter_config(instance, &config);
             printf("Encoder filter disabled (stock pass-through)\r\n");

@@ -18,14 +18,13 @@ typedef enum {
     InputEncoderDebugEventTypeRaw,
     InputEncoderDebugEventTypeEmitUp,
     InputEncoderDebugEventTypeEmitDown,
-    InputEncoderDebugEventTypeDropCancel,
-    InputEncoderDebugEventTypeDropReverse,
+    InputEncoderDebugEventTypeDropChatter,
     InputEncoderDebugEventTypeMax,
 } InputEncoderDebugEventType;
 
 typedef struct {
     InputEncoderDebugEventType type;
-    int32_t net_steps;
+    int32_t detail;
     uint32_t step_count;
     uint32_t tick_ms;
 } InputEncoderDebugEvent;
@@ -33,8 +32,7 @@ typedef struct {
 typedef struct {
     InputEncoderFilterConfig config;
     uint32_t emitted_count;
-    uint32_t dropped_cancel_count;
-    uint32_t dropped_reverse_count;
+    uint32_t dropped_chatter_count;
 } InputEncoderFilterStatus;
 
 typedef enum {
